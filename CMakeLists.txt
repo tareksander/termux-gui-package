@@ -28,7 +28,7 @@ set(files dialog files lockscreen-notes pkg view dmenu proot-distro)
 
 foreach(file ${files})
     configure_file(scripts/termux-gui-${file}.in scripts/termux-gui-${file} @ONLY)
-    install(PROGRAMS scripts/termux-gui-${file} TYPE BIN)
+    install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/scripts/termux-gui-${file} TYPE BIN)
 endforeach()
 
 add_custom_target(deb termux-create-package manifest.json)
