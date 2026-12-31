@@ -25,9 +25,6 @@
         "bin/termux-gui-pkg": {
             "source": "scripts/termux-gui-pkg"
         },
-        "bin/termux-gui-shell": {
-            "source": "scripts/termux-gui-shell"
-        },
         "bin/termux-gui-view": {
             "source": "scripts/termux-gui-view"
         },
