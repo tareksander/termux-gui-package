@@ -24,7 +24,7 @@ endforeach()
 
 set(bindings-url "https://github.com/tareksander/termux-gui-python-bindings")
 
-set(files dialog files lockscreen-notes pkg shell view dmenu proot-distro)
+set(files dialog files lockscreen-notes pkg view dmenu proot-distro)
 
 foreach(file ${files})
     configure_file(scripts/termux-gui-${file}.in scripts/termux-gui-${file} @ONLY)
