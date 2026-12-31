@@ -4,12 +4,14 @@ import sys
 import argparse
 import subprocess
 import os
+import json
+import time
 import re
-from pathlib import Path
 import base64
 import shlex
 import tempfile
 import io
+import shutil
 
 try:
     import termuxgui as tg
@@ -29,52 +31,61 @@ ubuntu_icon="""@distro-ubuntu-icon@"""
 void_icon="""@distro-void-icon@"""
 
 
-alpine = "alpine"
-arch = "archlinux"
-debian = "debian"
-fedora = "fedora"
-manjaro = "manjaro-aarch64"
-suse = "opensuse"
-ubuntu = "ubuntu"
-void = "void"
-
+# Icon keys used by both the quick-install presets and installed containers.
 icons = {
-    alpine: alpine_icon,
-    arch: arch_icon,
-    debian: debian_icon,
-    fedora: fedora_icon,
-    manjaro: manjaro_icon,
-    suse: suse_icon,
-    ubuntu: ubuntu_icon,
-    void: void_icon
+    "alpine": alpine_icon,
+    "arch": arch_icon,
+    "debian": debian_icon,
+    "fedora": fedora_icon,
+    "manjaro": manjaro_icon,
+    "tumbleweed": suse_icon,
+    "ubuntu": ubuntu_icon,
+    "void": void_icon,
 }
 
 
-prefix = "/data/data/com.termux/files/usr"
+# Image references recommended by proot-distro 5.x help pages.
+presets = [
+    ("Alpine", "alpine:latest", "alpine"),
+    ("Arch Linux", "archlinux/archlinux:latest", "arch"),
+    ("Debian", "debian:stable", "debian"),
+    ("Fedora", "fedora:latest", "fedora"),
+    ("Manjaro", "manjarolinux/base:latest", "manjaro"),
+    ("openSUSE", "opensuse/tumbleweed:latest", "tumbleweed"),
+    ("Ubuntu", "ubuntu:24.04", "ubuntu"),
+    ("Void", "ghcr.io/void-linux/void-musl:latest", "void"),
+]
 
-plugindir = f"{prefix}/etc/proot-distro"
-runtimedir = f"{prefix}/var/lib/proot-distro"
-dlcachedir = f"{runtimedir}/dlcache"
-installdir = f"{runtimedir}/installed-rootfs"
+
+termux_app_package = os.environ.get("TERMUX_APP__PACKAGE_NAME", "com.termux")
+prefix = os.environ.get(
+    "TERMUX__PREFIX", f"/data/data/{termux_app_package}/files/usr"
+)
+
+# proot-distro 5.x storage layout:
+#   containers/<name>/rootfs/  - installed containers
+#   containers/<name>/manifest.json - image reference, arch and OCI metadata
+#   cache/ - OCI layers and manifests cache
+# installed-rootfs/<name>/ is the legacy proot-distro 4.x layout. It is still
+# shown here and proot-distro login migrates it to the new layout.
+runtimedir = os.path.join(prefix, "var", "lib", "proot-distro")
+containersdir = os.path.join(runtimedir, "containers")
+legacydir = os.path.join(runtimedir, "installed-rootfs")
+cachedir = os.path.join(runtimedir, "cache")
+
+proot_distro_bin = os.path.join(prefix, "bin", "proot-distro")
+if not os.path.isfile(proot_distro_bin):
+    proot_distro_bin = shutil.which("proot-distro") or proot_distro_bin
+
+bash_bin = os.path.join(prefix, "bin", "bash")
+if not os.path.isfile(bash_bin):
+    bash_bin = shutil.which("bash") or "/bin/bash"
+
+name_regex = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*\Z")
 
 
 parser = argparse.ArgumentParser(description="A graphical frontend for proot-distro.")
 args = parser.parse_args()
-
-
-distros = []
-names = []
-
-nameregex = "(?<=DISTRO_NAME=\")([^\n]+)(?=\")"
-
-
-for plugin in Path(plugindir).iterdir():
-    if plugin.suffix == ".sh":
-        with plugin.open() as f:
-            m = re.search(nameregex, f.read())
-            if m != None:
-                distros.append(plugin.stem)
-                names.append(m.group(1))
 
 
 def FSUsage(path):
@@ -83,9 +94,10 @@ def FSUsage(path):
         for f in files:
             try:
                 usage += os.path.getsize(os.path.join(root, f))
-            except:
+            except OSError:
                 pass
     return usage
+
 
 def humanSize(size):
     postfixes = [" KiB", " MiB", " GiB"]
@@ -99,194 +111,374 @@ def humanSize(size):
     return str(round(size, 1)) + post
 
 
+def readManifest(name):
+    """Read containers/<name>/manifest.json, or return {} if absent/invalid."""
+    path = os.path.join(containersdir, name, "manifest.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
-def distroScreen(c, d, maina):
+
+def isRegistryReference(ref):
+    """True when ref is a registry image reference, not a path or URL."""
+    if not ref:
+        return False
+    lowered = ref.lower()
+    if lowered.startswith(("http://", "https://")):
+        return False
+    if ref.startswith(("/", "./", "../", "~")):
+        return False
+    return True
+
+
+def containerInfo(name, legacy):
+    info = {
+        "name": name,
+        "legacy": legacy,
+        "image_ref": "",
+        "arch": "",
+        "image_id": "",
+        "path": os.path.join(containersdir, name, "rootfs"),
+        "can_reset": False,
+    }
+    if legacy:
+        info["path"] = os.path.join(legacydir, name)
+        return info
+
+    data = readManifest(name)
+    ref = data.get("image_ref")
+    if isinstance(ref, str):
+        info["image_ref"] = ref
+    arch = data.get("arch")
+    if isinstance(arch, str):
+        info["arch"] = arch
+    manifest = data.get("manifest")
+    if isinstance(manifest, dict):
+        config = manifest.get("config")
+        if isinstance(config, dict):
+            digest = config.get("digest")
+            if isinstance(digest, str):
+                info["image_id"] = digest.split(":")[-1]
+
+    # proot-distro reset only works for containers installed from an OCI
+    # registry image, i.e. when manifest.json records a registry reference.
+    info["can_reset"] = bool(data) and isRegistryReference(info["image_ref"])
+    return info
+
+
+def containerExists(name, legacy):
+    if legacy:
+        return os.path.isdir(os.path.join(legacydir, name))
+    return os.path.isdir(os.path.join(containersdir, name, "rootfs"))
+
+
+def listInstalled():
+    """Return [(name, legacy), ...] for installed containers."""
+    entries = []
+    seen = set()
+    if os.path.isdir(containersdir):
+        try:
+            names = sorted(os.listdir(containersdir))
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith(".") or not containerExists(name, False):
+                continue
+            entries.append((name, False))
+            seen.add(name)
+    if os.path.isdir(legacydir):
+        try:
+            names = sorted(os.listdir(legacydir))
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith(".") or name in seen:
+                continue
+            path = os.path.join(legacydir, name)
+            if os.path.isdir(path) and os.path.isdir(os.path.join(path, "bin")):
+                entries.append((name, True))
+    return entries
+
+
+def iconKeyFor(info):
+    hay = " ".join([info["name"].lower(), info["image_ref"].lower()])
+    checks = [
+        ("alpine", ("alpine",)),
+        ("debian", ("debian",)),
+        ("ubuntu", ("ubuntu",)),
+        ("fedora", ("fedora",)),
+        ("manjaro", ("manjaro",)),
+        ("tumbleweed", ("tumbleweed", "opensuse", "suse")),
+        ("void", ("void",)),
+        ("arch", ("archlinux", "archlinuxarm")),
+    ]
+    if info["name"].lower() == "arch":
+        return "arch"
+    for key, needles in checks:
+        if any(needle in hay for needle in needles):
+            return key
+    return None
+
+
+def infoSummary(info):
+    if info["legacy"]:
+        return "legacy layout - login to migrate"
+    parts = [info["image_ref"] or "plain rootfs archive"]
+    if info["arch"]:
+        parts.append(info["arch"])
+    return " | ".join(parts)
+
+
+def addIcon(a, line, button, icon_key, height_multiplier=1):
+    """Add a distro icon beside button in the horizontal layout line."""
+    if icon_key not in icons:
+        return
+    width = 0
+    height = 0
+    for _ in range(50):
+        width, height = button.getdimensions()
+        if width and height:
+            break
+        time.sleep(0.02)
+    if width and height:
+        button.setlinearlayoutparams(1)
+        img = tg.ImageView(a, line)
+        img.setwidth(width / 2, px=True)
+        img.setheight(height * height_multiplier, px=True)
+    else:
+        img = tg.ImageView(a, line)
+        img.setwidth(32)
+        img.setheight(32)
+    img.setlinearlayoutparams(0)
+    img.setimage(base64.standard_b64decode(icons[icon_key]))
+
+
+def validImageInput(text):
+    if not text or text.startswith("-"):
+        return False
+    if any(ch in text for ch in (",", "\n", "\r", "\t", "\x00")):
+        return False
+    return True
+
+
+def runInTermux(cmd, logname=None):
+    """Run a shell command in the Termux RunCommandService and wait for it."""
+    pipefile = tempfile.mktemp(
+        prefix="termux-gui-proot-distro-", suffix=".fifo"
+    )
+    os.mkfifo(pipefile)
+    qp = shlex.quote(pipefile)
+    service_args = [
+        "am", "startservice",
+        "-n", f"{termux_app_package}/{termux_app_package}.app.RunCommandService",
+        "-a", "com.termux.RUN_COMMAND",
+        "--es", "com.termux.RUN_COMMAND_PATH", bash_bin,
+        "--esa", "com.termux.RUN_COMMAND_ARGUMENTS",
+        f"--posix,--noprofile,--norc,-c,--,trap '' SIGINT; {cmd}; echo 1 >> {qp}",
+    ]
+    if logname:
+        service_args += [
+            "--es", "RUN_COMMAND_SERVICE.EXTRA_RESULT_DIRECTORY",
+            os.path.join(prefix, "tmp"),
+            "--ez", "com.termux.RUN_COMMAND_RESULT_SINGLE_FILE", "true",
+            "--es", "RUN_COMMAND_SERVICE.EXTRA_RESULT_FILE_BASENAME", logname,
+        ]
+    try:
+        try:
+            result = subprocess.run(
+                service_args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return False
+        if result.returncode != 0:
+            return False
+        with io.open(pipefile, "r") as pipe:
+            pipe.read(1)
+        return True
+    finally:
+        try:
+            os.remove(pipefile)
+        except OSError:
+            pass
+
+
+def runProotDistro(subcommand, logname=None):
+    cmd = f"{shlex.quote(proot_distro_bin)} {subcommand}"
+    return runInTermux(cmd, logname=logname)
+
+
+def installCommand(image_ref, name=""):
+    parts = [shlex.quote(proot_distro_bin), "install"]
+    if name:
+        parts += ["--name", shlex.quote(name)]
+    parts.append(shlex.quote(image_ref))
+    return " ".join(parts)
+
+
+def confirmDialog(c, maina, message):
+    """Show a Yes/No dialog. Return True when confirmed, False otherwise."""
+    dlg = tg.Activity(c, dialog=True)
+
+    l = tg.LinearLayout(dlg)
+    l.setmargin(5)
+
+    title = tg.TextView(dlg, message, l)
+    title.settextsize(18)
+    title.setmargin(10, "bottom")
+
+    ll = tg.LinearLayout(dlg, l, vertical=False)
+
+    cancel = tg.Button(dlg, "No", ll)
+    cancel.setwidth("WRAP_CONTENT")
+    cancel.setmargin(50, "right")
+
+    ok = tg.Button(dlg, "Yes", ll)
+    ok.setwidth("WRAP_CONTENT")
+
+    for e in c.events():
+        if hasattr(e, "aid"):
+            if e.type == tg.Event.destroy and e.aid == maina.aid:
+                sys.exit(0)
+            if e.type == tg.Event.destroy and e.aid == dlg.aid:
+                return False
+            if e.type == tg.Event.click and e.aid == dlg.aid:
+                if e.id == ok.id:
+                    dlg.finish()
+                    return True
+                if e.id == cancel.id:
+                    dlg.finish()
+                    return False
+    return False
+
+
+def distroScreen(c, name, legacy, maina):
     a = tg.Activity(c, tid=maina.t.tid)
-    
+
     l = tg.LinearLayout(a)
     l.setmargin(5)
-    
+
     top = tg.LinearLayout(a, l, vertical=False)
     top.setlinearlayoutparams(0)
     top.setheight("WRAP_CONTENT")
-    
-    dname = names[distros.index(d)]
-    
+    top.setmargin(10, "bottom")
+
+    info = containerInfo(name, legacy)
+    dname = name
+    if info["image_ref"]:
+        dname = f"{name} ({info['image_ref']})"
+
     title = tg.TextView(a, dname, top)
     title.settextsize(20)
-    
-    top.setmargin(10, "bottom")
-    
-    if d in icons:
-        width = 0
-        height = 0
-        while width == 0:
-            width, height = title.getdimensions()
-        title.setlinearlayoutparams(1)
-        img = tg.ImageView(a, top)
-        img.setwidth(width/2, px=True)
-        img.setheight(height*2, px=True)
-        img.setlinearlayoutparams(0)
-        img.setimage(base64.standard_b64decode(icons[d]))
-    
-    
-    installed = False
-    
+
+    icon_key = iconKeyFor(info)
+    if icon_key:
+        addIcon(a, top, title, icon_key, height_multiplier=2)
+
+    installed = containerExists(name, legacy)
+
     status = tg.TextView(a, "Status:", l)
     status.setlinearlayoutparams(0)
     status.setheight("WRAP_CONTENT")
-    
+
     statusl = tg.LinearLayout(a, l)
     statusl.setlinearlayoutparams(0)
     statusl.setheight("WRAP_CONTENT")
     statusl.setmargin(5)
     statusl.setmargin(10, "left")
-    
+
     ins = tg.TextView(a, "", statusl)
-    
-    fsusage = tg.TextView(a, "", statusl)
-    
-    def updateFSUsage():
-            fsusage.settext("Filesystem usage: " + humanSize(FSUsage(os.path.join(installdir, d))))
-    
+
+    if legacy:
+        details = tg.TextView(a, "", statusl)
+        fsusage = tg.TextView(a, "", statusl)
+    else:
+        image = tg.TextView(a, "", statusl)
+        architecture = tg.TextView(a, "", statusl)
+        imageid = tg.TextView(a, "", statusl)
+        fsusage = tg.TextView(a, "", statusl)
+
+    def updateInfo():
+        nonlocal info, installed
+        info = containerInfo(name, legacy)
+        installed = containerExists(name, legacy)
+        if legacy:
+            ins.settext("installed (legacy layout)")
+            ins.settextcolor(0xffffff00)
+            details.settext(
+                "This container is in the old installed-rootfs/ layout. "
+                "Login migrates it to the current proot-distro layout automatically."
+            )
+        else:
+            if installed:
+                ins.settext("installed")
+                ins.settextcolor(0xff00ff00)
+            else:
+                ins.settext("not installed")
+                ins.settextcolor(0xffff0000)
+            image.settext(
+                "Image: " + (info["image_ref"] or "unknown (plain rootfs archive)")
+            )
+            architecture.settext("Architecture: " + (info["arch"] or "unknown"))
+            imageid.settext("Image ID: " + (info["image_id"][:12] or "unknown"))
+        fsusage.settext(
+            "Filesystem usage: " + humanSize(FSUsage(info["path"]))
+        )
+
+    updateInfo()
+
     login = tg.Button(a, "login", l)
     login.setlinearlayoutparams(0)
     login.setheight("WRAP_CONTENT")
-    
-    
-    install = tg.Button(a, "install", l)
-    install.setlinearlayoutparams(0)
-    install.setheight("WRAP_CONTENT")
-    
+
     dangerz = tg.TextView(a, "Danger zone:", l)
     dangerz.setlinearlayoutparams(0)
     dangerz.setheight("WRAP_CONTENT")
     dangerz.setmargin(30, "top")
-    
+
     dangerzl = tg.LinearLayout(a, l)
     dangerzl.setlinearlayoutparams(0)
     dangerzl.setheight("WRAP_CONTENT")
-    
-    reset = tg.Button(a, "Reset", dangerzl)
-    reset.settextcolor(0xffff0000)
-    
-    uninstall = tg.Button(a, "Uninstall", dangerzl)
-    uninstall.settextcolor(0xffff0000)
-    
-    
-    def checkInstalled():
-        nonlocal installed
-        installed = os.path.isdir(os.path.join(os.path.join(installdir, d), "bin"))
-        if installed:
-            ins.settext("installed")
-            ins.settextcolor(0xff00ff00)
-            install.setvisibility(0)
-            fsusage.setvisibility(2)
-            login.setvisibility(2)
-            dangerz.setvisibility(2)
-            dangerzl.setvisibility(2)
-            updateFSUsage()
+
+    reset = None
+    uninstall = None
+    if not legacy:
+        if info["can_reset"]:
+            reset = tg.Button(a, "Reset", dangerzl)
+            reset.settextcolor(0xffff0000)
         else:
-            ins.settext("not installed")
-            ins.settextcolor(0xffff0000)
-            fsusage.setvisibility(0)
-            login.setvisibility(0)
-            dangerz.setvisibility(0)
-            dangerzl.setvisibility(0)
-            install.setvisibility(2)
-    
-    checkInstalled()
-    
-    
-    def resetDialog():
-        a = tg.Activity(c, dialog=True)
-        
-        l = tg.LinearLayout(a)
-        l.setmargin(5)
-        
-        
-        title = tg.TextView(a, f"Do you really want to reset {dname}? All files in the distro will be lost.", l)
-        title.settextsize(18)
-        title.setmargin(10, "bottom")
-        
-        ll = tg.LinearLayout(a, l, vertical=False)
-        
-        cancel = tg.Button(a, "No", ll)
-        cancel.setwidth("WRAP_CONTENT")
-        cancel.setmargin(50, "right")
-        
-        ok = tg.Button(a, "Yes", ll)
-        ok.setwidth("WRAP_CONTENT")
-        
-        
-        for e in c.events():
-            if hasattr(e, "aid"):
-                if e.type == tg.Event.destroy and e.aid == maina.aid:
-                    sys.exit(0)
-                if e.type == tg.Event.destroy and e.aid == a.aid:
-                    return
-                if e.type == tg.Event.click and e.aid == a.aid:
-                    if e.id == ok:
-                        pipefile = tempfile.mktemp(suffix="termux-gui-proot-distro-reset")
-                        os.mkfifo(pipefile)
-                        qd = shlex.quote(d)
-                        qp = shlex.quote(pipefile)
-                        subprocess.run([
-                            "am", "startservice",
-                            "-n", "com.termux/com.termux.app.RunCommandService",
-                            "-a", "com.termux.RUN_COMMAND",
-                            "--es", "com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash",
-                            "--esa", "com.termux.RUN_COMMAND_ARGUMENTS", f"--posix,--noprofile,--norc,-c,--,trap '' SIGINT; proot-distro reset {qd}; echo 1 >> {qp}"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
-                        with io.open(pipefile, "r") as pipe:
-                            pipe.read(1)
-                        maina.t.bringtofront()
-                        a.finish()
-                        return
-                    if e.id == cancel:
-                        a.finish()
-                        return
-    
-    
-    def uninstallDialog():
-        a = tg.Activity(c, dialog=True)
-        
-        l = tg.LinearLayout(a)
-        l.setmargin(5)
-        
-        
-        title = tg.TextView(a, f"Do you really want to uninstall {dname}? All files in the distro will be lost.", l)
-        title.settextsize(18)
-        title.setmargin(10, "bottom")
-        
-        ll = tg.LinearLayout(a, l, vertical=False)
-        
-        cancel = tg.Button(a, "No", ll)
-        cancel.setwidth("WRAP_CONTENT")
-        cancel.setmargin(50, "right")
-        
-        ok = tg.Button(a, "Yes", ll)
-        ok.setwidth("WRAP_CONTENT")
-        
-        
-        for e in c.events():
-            if hasattr(e, "aid"):
-                if e.type == tg.Event.destroy and e.aid == maina.aid:
-                    sys.exit(0)
-                if e.type == tg.Event.destroy and e.aid == a.aid:
-                    return
-                if e.type == tg.Event.click and e.aid == a.aid:
-                    if e.id == ok:
-                        subprocess.run(["rm", "-rf", os.path.join(installdir, d)])
-                        a.finish()
-                        checkInstalled()
-                        return
-                    if e.id == cancel:
-                        a.finish()
-                        return
-    
-    
+            noreset = tg.TextView(
+                a,
+                "Reset is available only for containers installed from a registry image.",
+                dangerzl,
+            )
+            noreset.settextcolor(0xffffff00)
+        uninstall = tg.Button(a, "Uninstall", dangerzl)
+        uninstall.settextcolor(0xffff0000)
+    else:
+        migratehint = tg.TextView(
+            a,
+            "Reset and uninstall become available after login migrates the container.",
+            dangerzl,
+        )
+        migratehint.settextcolor(0xffffff00)
+
+    def updateVisibility():
+        if installed:
+            login.setvisibility(tg.View.VISIBLE)
+            dangerz.setvisibility(tg.View.VISIBLE)
+            dangerzl.setvisibility(tg.View.VISIBLE)
+        else:
+            login.setvisibility(tg.View.GONE)
+            dangerz.setvisibility(tg.View.GONE)
+            dangerzl.setvisibility(tg.View.GONE)
+
+    updateVisibility()
+
     for e in c.events():
         if hasattr(e, "aid"):
             if e.type == tg.Event.destroy and e.aid == maina.aid:
@@ -295,114 +487,193 @@ def distroScreen(c, d, maina):
                 if e.type == tg.Event.destroy:
                     return
                 if e.type == tg.Event.resume:
-                    checkInstalled()
+                    updateInfo()
+                    updateVisibility()
                 if e.type == tg.Event.click:
-                    if e.id == install and not installed:
-                        pipefile = tempfile.mktemp(suffix="termux-gui-proot-distro-install")
-                        os.mkfifo(pipefile)
-                        qd = shlex.quote(d)
-                        qp = shlex.quote(pipefile)
-                        subprocess.run([
-                            "am", "startservice",
-                            "-n", "com.termux/com.termux.app.RunCommandService",
-                            "-a", "com.termux.RUN_COMMAND",
-                            "--es", "com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash",
-                            "--esa", "com.termux.RUN_COMMAND_ARGUMENTS", f"--posix,--noprofile,--norc,-c,--,trap '' SIGINT; proot-distro install {qd}; echo 1 >> {qp}",
-                            "--es", "RUN_COMMAND_SERVICE.EXTRA_RESULT_DIRECTORY", "/data/data/com.termux/files/usr/tmp",
-                            "--ez", "com.termux.RUN_COMMAND_RESULT_SINGLE_FILE", "true",
-                            "--es", "RUN_COMMAND_SERVICE.EXTRA_RESULT_FILE_BASENAME", "proot-distro-gui-install-log"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
-                        with io.open(pipefile, "r") as pipe:
-                            pipe.read(1)
-                        maina.t.bringtofront()
-                    if e.id == login and installed:
-                        pipefile = tempfile.mktemp(suffix="termux-gui-proot-distro-login")
-                        os.mkfifo(pipefile)
-                        qd = shlex.quote(d)
-                        qp = shlex.quote(pipefile)
-                        subprocess.run([
-                            "am", "startservice",
-                            "-n", "com.termux/com.termux.app.RunCommandService",
-                            "-a", "com.termux.RUN_COMMAND",
-                            "--es", "com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash",
-                            "--esa", "com.termux.RUN_COMMAND_ARGUMENTS", f"--posix,--noprofile,--norc,-c,--,trap '' SIGINT; proot-distro login {qd}; echo 1 >> {qp}"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
-                        with io.open(pipefile, "r") as pipe:
-                            pipe.read(1)
-                        maina.t.bringtofront()
-                    if e.id == uninstall:
-                        uninstallDialog()
-                    if e.id == reset:
-                        resetDialog()
-
+                    if e.id == login.id and installed:
+                        ok = runProotDistro(f"login {shlex.quote(name)}")
+                        if ok:
+                            maina.t.bringtofront()
+                        if legacy:
+                            # Login may have migrated the container.
+                            a.finish()
+                            return
+                        updateInfo()
+                    if reset is not None and e.id == reset.id:
+                        if confirmDialog(
+                            c,
+                            maina,
+                            f"Do you really want to reset {name}? All files in the container will be lost.",
+                        ):
+                            ok = runProotDistro(f"reset {shlex.quote(name)}")
+                            if ok:
+                                maina.t.bringtofront()
+                            a.finish()
+                            return
+                    if uninstall is not None and e.id == uninstall.id:
+                        if confirmDialog(
+                            c,
+                            maina,
+                            f"Do you really want to uninstall {name}? All files in the container will be lost.",
+                        ):
+                            ok = runProotDistro(f"remove {shlex.quote(name)}")
+                            if ok:
+                                maina.t.bringtofront()
+                            a.finish()
+                            return
 
 
 def main():
     with tg.Connection() as c:
         a = tg.Activity(c)
         a.settaskdescription("proot-distro-gui", icon)
-        
+
         layout = tg.LinearLayout(a)
         sv = tg.NestedScrollView(a, layout)
-        
+
         l = tg.LinearLayout(a, sv)
         ov = tg.LinearLayout(a, l)
         ov.setmargin(25, "bottom")
-        
+
         total = tg.TextView(a, "Total filesystem usage: ", ov)
-        dlcache = tg.TextView(a, "Download cache: ", ov)
-        
+        cacheusage = tg.TextView(a, "Cache usage: ", ov)
+
         clearcache = tg.Button(a, "clear cache", ov)
         clearcache.setlinearlayoutparams(0)
         clearcache.setwidth("WRAP_CONTENT")
-        
-        def updateFSUsage():
-            total.settext("Total Filesystem usage: " + humanSize(FSUsage(runtimedir)))
-            
-        def updateDLCacheUsage():
-            dlcache.settext("Download cache: " + humanSize(FSUsage(dlcachedir)))
-            updateFSUsage()
-        updateDLCacheUsage()
-        
-        
-        distrobuttons = []
-        
-        for i, d in enumerate(distros):
+
+        def updateUsage():
+            total.settext("Total filesystem usage: " + humanSize(FSUsage(runtimedir)))
+            cacheusage.settext("Cache usage: " + humanSize(FSUsage(cachedir)))
+
+        # Install section: proot-distro 5.x installs Docker/OCI images,
+        # rootfs archives and URLs; it no longer uses distro plugin scripts.
+        installheading = tg.TextView(a, "Install a container:", l)
+        installheading.settextsize(18)
+        installheading.setmargin(15, "top")
+
+        installhint = tg.TextView(
+            a,
+            "Image reference, for example ubuntu:24.04, alpine:3.21 or ghcr.io/user/image:tag",
+            l,
+        )
+
+        imageentry = tg.EditText(a, "", l, True)
+
+        namehint = tg.TextView(a, "Container name (optional):", l)
+        namehint.setmargin(5, "top")
+
+        nameentry = tg.EditText(a, "", l, True)
+
+        installbutton = tg.Button(a, "Install", l)
+        installbutton.setlinearlayoutparams(0)
+        installbutton.setwidth("WRAP_CONTENT")
+
+        installmsg = tg.TextView(a, "", l)
+
+        quicklabel = tg.TextView(a, "Quick install:", l)
+        quicklabel.setmargin(15, "top")
+
+        presetbuttons = {}
+        for label, image_ref, icon_key in presets:
             line = tg.LinearLayout(a, l, vertical=False)
-            line.setmargin(10, "bottom")
-            b = tg.Button(a, names[i], line)
-            distrobuttons.append(b)
-            if d in icons:
-                width = 0
-                height = 0
-                while width == 0:
-                    width, height = b.getdimensions()
-                b.setlinearlayoutparams(1)
-                img = tg.ImageView(a, line)
-                img.setwidth(width/2, px=True)
-                img.setheight(height, px=True)
-                img.setlinearlayoutparams(0)
-                img.setimage(base64.standard_b64decode(icons[d]))
-                
-                
-        
-        
-        
-        
+            line.setlinearlayoutparams(0)
+            line.setheight("WRAP_CONTENT")
+            line.setmargin(5, "bottom")
+            b = tg.Button(a, label, line)
+            addIcon(a, line, b, icon_key)
+            presetbuttons[b.id] = (label, image_ref)
+
+        containersheading = tg.TextView(a, "Containers:", l)
+        containersheading.settextsize(18)
+        containersheading.setmargin(15, "top")
+
+        containerlist = tg.LinearLayout(a, l)
+
+        container_buttons = {}
+
+        def refreshContainers():
+            container_buttons.clear()
+            containerlist.clearchildren()
+            entries = listInstalled()
+            if not entries:
+                empty = tg.TextView(a, "No containers installed.", containerlist)
+                empty.setmargin(5)
+                return
+            for name, legacy in entries:
+                info = containerInfo(name, legacy)
+                entry = tg.LinearLayout(a, containerlist)
+                entry.setlinearlayoutparams(0)
+                entry.setheight("WRAP_CONTENT")
+                entry.setmargin(5, "bottom")
+                line = tg.LinearLayout(a, entry, vertical=False)
+                line.setlinearlayoutparams(0)
+                line.setheight("WRAP_CONTENT")
+                b = tg.Button(a, name, line)
+                addIcon(a, line, b, iconKeyFor(info))
+                container_buttons[b.id] = (name, legacy)
+                meta = tg.TextView(a, infoSummary(info), entry)
+                meta.setmargin(5, "left")
+
+        refreshContainers()
+        updateUsage()
+
+        def installImage(image_ref, name=""):
+            if not validImageInput(image_ref):
+                installmsg.settext(
+                    "Enter a valid image reference (for example ubuntu:24.04)."
+                )
+                installmsg.settextcolor(0xffff0000)
+                return False
+            if name and not name_regex.match(name):
+                installmsg.settext(
+                    "Container name must start with a letter or digit and may contain letters, digits, '_', '.' and '-'."
+                )
+                installmsg.settextcolor(0xffff0000)
+                return False
+            installmsg.settext("")
+            ok = runInTermux(installCommand(image_ref, name), logname="proot-distro-gui-install-log")
+            if ok:
+                a.t.bringtofront()
+            refreshContainers()
+            updateUsage()
+            return ok
+
         for e in c.events():
-            if e.type == tg.Event.destroy and e.aid == a.aid:
-                sys.exit(0)
-            if e.type == tg.Event.click and e.aid == a.aid:
-                if e.id == clearcache:
-                    for f in os.listdir(dlcachedir):
-                        os.remove(os.path.join(dlcachedir, f))
-                    updateDLCacheUsage()
-                    continue
-                if e.id in distrobuttons:
-                    db = distrobuttons[distrobuttons.index(e.id)]
-                    distro = distros[names.index(db.gettext())]
-                    distroScreen(c, distro, a)
-                    updateDLCacheUsage()
+            if hasattr(e, "aid"):
+                if e.type == tg.Event.destroy and e.aid == a.aid:
+                    sys.exit(0)
+                if e.aid == a.aid:
+                    if e.type == tg.Event.resume:
+                        updateUsage()
+                        refreshContainers()
+                    if e.type == tg.Event.click:
+                        if e.id == clearcache.id:
+                            ok = runProotDistro("clear-cache")
+                            if ok:
+                                a.t.bringtofront()
+                            updateUsage()
+                            continue
+                        if e.id == installbutton.id:
+                            image_ref = imageentry.gettext().strip()
+                            name = nameentry.gettext().strip()
+                            installImage(image_ref, name)
+                            continue
+                        if e.id in presetbuttons:
+                            label, image_ref = presetbuttons[e.id]
+                            if confirmDialog(
+                                c,
+                                a,
+                                f"Install {label} from {image_ref}?",
+                            ):
+                                installImage(image_ref)
+                            continue
+                        if e.id in container_buttons:
+                            name, legacy = container_buttons[e.id]
+                            distroScreen(c, name, legacy, a)
+                            updateUsage()
+                            refreshContainers()
+                            continue
+
+
 main()
